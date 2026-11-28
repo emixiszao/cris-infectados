@@ -3,6 +3,8 @@
 
 export const KEY_PESSOAS = "com.cris.infectados/pessoas";
 export const KEY_LIGACOES = "com.cris.infectados/ligacoes";
+export const KEY_PAGINAS = "com.cris.infectados/paginas";   // quantos quadros de árvore existem
+export const MAX_PAGINAS = 6;
 
 export const ESTAGIOS = ["", "I", "II", "III", "IV"];
 export const REGIOES = {
@@ -16,9 +18,21 @@ export const REGIOES = {
 const texto = (v, max) => String(v ?? "").trim().slice(0, max);
 const num01 = (v, padrao) => { const n = Number(v); return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : padrao; };
 const fotoValida = v => { const s = String(v ?? "").trim(); return s === "" || (/^https?:\/\//i.test(s) && s.length <= 400) ? s : null; };
+const numPagina = v => { const n = Math.trunc(Number(v)); return Number.isFinite(n) && n >= 1 && n <= MAX_PAGINAS ? n : 1; };
 
 // ---------- normalização ----------
+// arv: em quais quadros da árvore a pessoa aparece e onde ({ "1": { tx, ty }, "2": ... }).
+// Dados antigos (tx/ty soltos) viram a posição no quadro 1.
 export function normalizarPessoa(p) {
+  const arv = {};
+  if (p.arv && typeof p.arv === "object") {
+    for (const [k, v] of Object.entries(p.arv)) {
+      const n = Math.trunc(Number(k));
+      if (n >= 1 && n <= MAX_PAGINAS && v) arv[n] = { tx: num01(v.tx, 0.5), ty: num01(v.ty, 0.5) };
+    }
+  } else if (p.tx != null || p.ty != null) {
+    arv[1] = { tx: num01(p.tx, 0.5), ty: num01(p.ty, 0.5) };
+  }
   return {
     id: String(p.id),
     nome: texto(p.nome, 40),
@@ -27,12 +41,17 @@ export function normalizarPessoa(p) {
     regiao: REGIOES[p.regiao] ? p.regiao : "",
     assinatura: texto(p.assinatura, 40),
     fx: num01(p.fx, 0.5), fy: num01(p.fy, 0),      // posição da ficha no quadro de fotos
-    tx: num01(p.tx, 0.5), ty: num01(p.ty, 0.5)      // posição da bolinha na árvore
+    arv
   };
 }
 export const normalizarPessoas = l => (Array.isArray(l) ? l : []).filter(p => p && p.id != null).map(normalizarPessoa);
 export const normalizarLigacoes = l => (Array.isArray(l) ? l : [])
-  .filter(x => x && x.id != null && x.de != null && x.para != null).map(x => ({ id: String(x.id), de: String(x.de), para: String(x.para) }));
+  .filter(x => x && x.id != null && x.de != null && x.para != null)
+  .map(x => ({ id: String(x.id), de: String(x.de), para: String(x.para), pagina: numPagina(x.pagina) }));
+export function normalizarPaginas(v, pessoas, ligacoes) {
+  const usadas = [...pessoas.flatMap(p => Object.keys(p.arv).map(Number)), ...ligacoes.map(l => l.pagina)];
+  return Math.min(MAX_PAGINAS, Math.max(1, Math.trunc(Number(v)) || 1, ...usadas));
+}
 
 // ---------- árvore ----------
 function alcanca(ligacoes, origem, destino) {
@@ -48,7 +67,7 @@ function alcanca(ligacoes, origem, destino) {
 }
 
 // Organiza a árvore em níveis: quem mordeu primeiro em cima, os mordidos embaixo.
-// dims = { w, h, r }: tamanho da área da árvore e raio das bolinhas (px). Devolve { id: { tx, ty } } em frações.
+// pessoas/ligacoes = só as do quadro atual. dims = { w, h, r }. Devolve { id: { tx, ty } } em frações.
 export function layoutArvore(pessoas, ligacoes, dims) {
   const ids = pessoas.map(p => p.id);
   const filhos = new Map(ids.map(i => [i, []])), pais = new Map(ids.map(i => [i, []]));
@@ -96,7 +115,7 @@ export function layoutArvore(pessoas, ligacoes, dims) {
 }
 
 // ---------- regras de edição ----------
-// est = { pessoas, ligacoes } (é alterado). mestre = true/false. Devolve { ok, motivo }.
+// est = { pessoas, ligacoes, paginas } (é alterado). mestre = true/false. Devolve { ok, motivo }.
 export function aplicarOp(est, op, mestre) {
   const nao = motivo => ({ ok: false, motivo });
   if (!op || typeof op.tipo !== "string") return nao("Pedido inválido.");
@@ -107,7 +126,9 @@ export function aplicarOp(est, op, mestre) {
       if (!mestre) return nao("Só o mestre adiciona pessoas.");
       if (!op.pessoa || op.pessoa.id == null) return nao("Pessoa inválida.");
       if (achar(op.pessoa.id)) return nao("Essa pessoa já existe.");
-      est.pessoas.push(normalizarPessoa(op.pessoa));
+      const p = normalizarPessoa(op.pessoa);
+      if (!Object.keys(p.arv).length) p.arv[1] = { tx: 0.5, ty: 0.5 };
+      est.pessoas.push(p);
       return { ok: true };
     }
     case "pessoa.remove": {
@@ -135,29 +156,61 @@ export function aplicarOp(est, op, mestre) {
       return { ok: true };
     }
     case "no.mover": {
-      const p = achar(op.id);
+      const p = achar(op.id), pg = numPagina(op.pagina);
       if (!p) return nao("Pessoa não encontrada.");
-      p.tx = num01(op.tx, p.tx); p.ty = num01(op.ty, p.ty);
+      if (!p.arv[pg]) return nao("Essa pessoa não está neste quadro.");
+      p.arv[pg] = { tx: num01(op.tx, p.arv[pg].tx), ty: num01(op.ty, p.arv[pg].ty) };
+      return { ok: true };
+    }
+    case "no.add": {
+      const p = achar(op.id), pg = numPagina(op.pagina);
+      if (!p) return nao("Pessoa não encontrada.");
+      if (pg > est.paginas) return nao("Esse quadro não existe.");
+      if (p.arv[pg]) return nao("Essa pessoa já está neste quadro.");
+      p.arv[pg] = { tx: num01(op.tx, 0.5), ty: num01(op.ty, 0.5) };
+      return { ok: true };
+    }
+    case "no.remove": {
+      const p = achar(op.id), pg = numPagina(op.pagina);
+      if (!p) return nao("Pessoa não encontrada.");
+      delete p.arv[pg];
+      est.ligacoes = est.ligacoes.filter(l => !(l.pagina === pg && (l.de === p.id || l.para === p.id)));
       return { ok: true };
     }
     case "arvore.posicoes": {
+      const pg = numPagina(op.pagina);
       for (const [id, v] of Object.entries(op.posicoes || {})) {
         const p = achar(id);
-        if (p && v) { p.tx = num01(v.tx, p.tx); p.ty = num01(v.ty, p.ty); }
+        if (p && v && p.arv[pg]) p.arv[pg] = { tx: num01(v.tx, p.arv[pg].tx), ty: num01(v.ty, p.arv[pg].ty) };
       }
       return { ok: true };
     }
     case "ligacao.add": {
-      const de = String(op.de), para = String(op.para);
-      if (!achar(de) || !achar(para)) return nao("Pessoa não encontrada.");
+      const de = String(op.de), para = String(op.para), pg = numPagina(op.pagina);
+      const a = achar(de), b = achar(para);
+      if (!a || !b) return nao("Pessoa não encontrada.");
+      if (!a.arv[pg] || !b.arv[pg]) return nao("As duas pessoas precisam estar neste quadro.");
       if (de === para) return nao("Ninguém morde a si mesmo.");
-      if (est.ligacoes.some(l => l.de === de && l.para === para)) return nao("Essa mordida já está na árvore.");
-      if (alcanca(est.ligacoes, para, de)) return nao("Isso faria um ciclo: quem foi mordido não pode ter mordido antes.");
-      est.ligacoes.push({ id: String(op.id || `${de}>${para}`), de, para });
+      const daPagina = est.ligacoes.filter(l => l.pagina === pg);
+      if (daPagina.some(l => l.de === de && l.para === para)) return nao("Essa mordida já está na árvore.");
+      if (alcanca(daPagina, para, de)) return nao("Isso faria um ciclo: quem foi mordido não pode ter mordido antes.");
+      est.ligacoes.push({ id: String(op.id || `${pg}:${de}>${para}`), de, para, pagina: pg });
       return { ok: true };
     }
     case "ligacao.remove": {
       est.ligacoes = est.ligacoes.filter(l => l.id !== String(op.id));
+      return { ok: true };
+    }
+    case "pagina.nova": {
+      if (est.paginas >= MAX_PAGINAS) return nao(`O máximo é ${MAX_PAGINAS} quadros.`);
+      est.paginas += 1;
+      return { ok: true };
+    }
+    case "pagina.apagar": {
+      const pg = numPagina(op.pagina);
+      if (pg !== est.paginas || est.paginas <= 1) return nao("Só dá para apagar o último quadro.");
+      if (est.pessoas.some(p => p.arv[pg]) || est.ligacoes.some(l => l.pagina === pg)) return nao("O quadro precisa estar vazio.");
+      est.paginas -= 1;
       return { ok: true };
     }
     default:
@@ -170,13 +223,15 @@ let fila = Promise.resolve();
 export function gravar(OBR, op, mestre) {
   fila = fila.then(async () => {
     const meta = await OBR.room.getMetadata();
-    const est = { pessoas: normalizarPessoas(meta[KEY_PESSOAS]), ligacoes: normalizarLigacoes(meta[KEY_LIGACOES]) };
-    const antes = { p: JSON.stringify(est.pessoas), l: JSON.stringify(est.ligacoes) };
+    const pessoas = normalizarPessoas(meta[KEY_PESSOAS]), ligacoes = normalizarLigacoes(meta[KEY_LIGACOES]);
+    const est = { pessoas, ligacoes, paginas: normalizarPaginas(meta[KEY_PAGINAS], pessoas, ligacoes) };
+    const antes = { p: JSON.stringify(est.pessoas), l: JSON.stringify(est.ligacoes), g: est.paginas };
     const r = aplicarOp(est, op, mestre);
     if (!r.ok) return r;
     const mudanca = {};
     if (JSON.stringify(est.pessoas) !== antes.p) mudanca[KEY_PESSOAS] = est.pessoas;
     if (JSON.stringify(est.ligacoes) !== antes.l) mudanca[KEY_LIGACOES] = est.ligacoes;
+    if (est.paginas !== antes.g) mudanca[KEY_PAGINAS] = est.paginas;
     if (Object.keys(mudanca).length) await OBR.room.setMetadata(mudanca);
     return r;
   }).catch(e => ({ ok: false, motivo: e?.error?.message ?? e?.message ?? "Erro ao salvar." }));
