@@ -1,0 +1,16 @@
+{
+  "name": "Cris Quadro de Infectados",
+  "version": "1.0.0",
+  "manifest_version": 1,
+  "description": "Quadro dos infectados da cidade, com fichas e uma árvore de mordidas. Abre para todos junto com o mestre.",
+  "author": "@mestremxrpg no Youtube",
+  "icon": "https://emixiszao.github.io/cris-infectados/icon.svg",
+  "background_url": "https://emixiszao.github.io/cris-infectados/background.html",
+  "action": {
+    "title": "Infectados",
+    "icon": "https://emixiszao.github.io/cris-infectados/icon.svg",
+    "popover": "https://emixiszao.github.io/cris-infectados/abrir.html",
+    "width": 24,
+    "height": 24
+  }
+}

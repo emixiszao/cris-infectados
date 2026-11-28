@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<title>Cris Quadro de Infectados - segundo plano</title>
+</head>
+<body>
+<script type="module">
+// 1) O quadro abre para todos quando o MESTRE abre (jogadores não abrem por conta própria).
+// 2) Os pedidos de edição dos jogadores chegam aqui e o mestre os grava na sala, com as regras de ops.js.
+import OBR from "https://esm.sh/@owlbear-rodeo/sdk@3";
+import { gravar } from "./ops.js";
+
+const MODAL_ID = "com.cris.infectados/janela";
+const ABERTO_KEY = "com.cris.infectados/aberto";      // { aberto, n } na sala; só o mestre escreve
+const CANAL_PEDIDO = "com.cris.infectados/pedido";    // jogador -> mestre
+const VALIDADE_MS = 6 * 60 * 60 * 1000;
+
+let isGM = false;
+let ultimoN = null;
+
+async function abrirQuadro() {
+  try {
+    const [W, H] = await Promise.all([OBR.viewport.getWidth(), OBR.viewport.getHeight()]);
+    await OBR.modal.close(MODAL_ID).catch(() => {});
+    await OBR.modal.open({
+      id: MODAL_ID,
+      url: new URL("quadro.html", location.href).href,
+      width: Math.round(W - 90),     // menos que a tela, para não aparecer barra de rolagem
+      height: Math.round(H - 90),
+      hidePaper: true
+    });
+  } catch (e) {
+    OBR.notification.show("Não foi possível abrir o quadro.", "ERROR");
+  }
+}
+const fecharQuadro = () => OBR.modal.close(MODAL_ID).catch(() => {});
+const vigente = e => e?.aberto && typeof e.n === "number" && Date.now() - e.n < VALIDADE_MS;
+
+OBR.onReady(async () => {
+  isGM = (await OBR.player.getRole()) === "GM";
+  const atual = (await OBR.room.getMetadata())[ABERTO_KEY];
+  ultimoN = atual?.n ?? null;
+  if (vigente(atual)) abrirQuadro();
+
+  OBR.player.onChange(p => { isGM = p.role === "GM"; });
+
+  OBR.room.onMetadataChange(m => {
+    const e = m[ABERTO_KEY];
+    if (!e || e.n === ultimoN) return;
+    ultimoN = e.n;
+    if (e.aberto) abrirQuadro(); else fecharQuadro();
+  });
+
+  OBR.action.onOpenChange(async aberto => {
+    if (!aberto) return;
+    if (isGM) {
+      const n = Date.now();
+      ultimoN = n;
+      try { await OBR.room.setMetadata({ [ABERTO_KEY]: { aberto: true, n } }); } catch (e) { /* abre só para o mestre */ }
+      await abrirQuadro();
+    } else {
+      OBR.notification.show("O quadro de infectados abre junto com o mestre.");
+    }
+    await OBR.action.close();
+  });
+
+  // pedidos dos jogadores: o mestre grava, sempre com as regras de jogador (não podem trocar nome/foto nem adicionar/remover)
+  OBR.broadcast.onMessage(CANAL_PEDIDO, ev => {
+    if (isGM && ev.data?.op) gravar(OBR, ev.data.op, false);
+  });
+});
+</script>
+</body>
+</html>
