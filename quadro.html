@@ -129,6 +129,12 @@
   .rot { display:block; font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:#9a93ad; margin:10px 0 4px; }
   #lateral input[type=text], #lateral select { width:100%; background:#0f0d15; border:1px solid #322c42; padding:7px 8px; font-weight:400; }
   #lateral input:disabled, #lateral select:disabled { opacity:.55; }
+  /* texto digitado em BRANCO (antes ficava preto no fundo escuro) */
+  #lateral input[type=text] { color:#fff; caret-color:#fff; }
+  #lateral input::placeholder { color:#8c85a0; opacity:1; }
+  #lateral input:disabled { -webkit-text-fill-color:#fff; }
+  #lateral select { color-scheme:dark; }
+  #lateral option { background:#0f0d15; color:#fff; }
   #lista { display:grid; gap:4px; max-height:150px; overflow:auto; margin-top:8px; }
   #lista button { display:flex; align-items:center; gap:8px; text-align:left; background:#1f1b2a; border:1px solid #322c42; font-weight:500; padding:6px 8px; }
   #lista button.sel { border-color:#fff; background:#2a2342; }
@@ -181,6 +187,7 @@
       <button class="principal" id="novo" hidden>+ Novo infectado</button>
       <div class="dica" id="dica-geral">Clique numa ficha ou bolinha para escolher: 👁 ver ou ✏ editar. Arraste para mover. Na árvore, arraste a bolinha amarela ● de baixo de uma pessoa até quem ela mordeu. As setas do topo da árvore trocam de quadro.</div>
       <div id="lista"></div>
+      <div class="dica" id="uso" hidden style="margin-top:8px"></div>
       <div id="editor" class="bloco" hidden></div>
       <div class="bloco" id="quadro-bloco">
         <span class="rot" style="margin-top:0">Quadro da árvore: <b id="pg-txt"></b></span>
@@ -200,7 +207,7 @@
 
 <script type="module">
 import OBR from "https://esm.sh/@owlbear-rodeo/sdk@3";
-import { KEY_PESSOAS, KEY_LIGACOES, KEY_PAGINAS, MAX_PAGINAS, REGIOES, ESTAGIOS, normalizarPessoas, normalizarLigacoes, normalizarPaginas, aplicarOp, layoutArvore, gravar } from "./ops.js";
+import { KEY_PESSOAS, KEY_LIGACOES, KEY_PAGINAS, MAX_PAGINAS, REGIOES, ESTAGIOS, normalizarPessoas, normalizarLigacoes, normalizarPaginas, aplicarOp, layoutArvore, gravar, empacotar } from "./ops.js";
 
 const MODAL_ID = "com.cris.infectados/janela";
 const ABERTO_KEY = "com.cris.infectados/aberto";
@@ -273,10 +280,26 @@ async function pedir(op) {
   if (!r.ok) { OBR.notification.show(r.motivo || "Não foi possível.", "ERROR"); return r; }
   renderTudo();
   try {
-    if (isGM) { const g = await gravar(OBR, op, true); if (!g.ok) OBR.notification.show(g.motivo || "Não foi possível salvar.", "ERROR"); }
-    else await OBR.broadcast.sendMessage(CANAL_PEDIDO, { op });
-  } catch (e) { OBR.notification.show("Não foi possível salvar: " + textoErro(e), "ERROR"); }
+    if (isGM) {
+      const g = await gravar(OBR, op, true);
+      if (!g.ok) { OBR.notification.show(g.motivo || "Não foi possível salvar.", "ERROR"); await ressincronizar(); return g; }
+    } else await OBR.broadcast.sendMessage(CANAL_PEDIDO, { op });
+  } catch (e) {
+    OBR.notification.show("Não foi possível salvar: " + textoErro(e), "ERROR");
+    await ressincronizar();
+    return { ok: false, motivo: textoErro(e) };
+  }
   return r;
+}
+function lerDados(m) {
+  pessoas = normalizarPessoas(m[KEY_PESSOAS]);
+  ligacoes = normalizarLigacoes(m[KEY_LIGACOES], pessoas);
+  paginas = normalizarPaginas(m[KEY_PAGINAS], pessoas, ligacoes);
+  if (pagina > paginas) pagina = paginas;
+}
+// o que ficou só na tela e não foi salvo é descartado: a tela volta a mostrar o que está de fato na sala
+async function ressincronizar() {
+  try { lerDados(await OBR.room.getMetadata()); renderTudo(); } catch (e) { /* ignora */ }
 }
 
 // ---------- geometria ----------
@@ -312,7 +335,7 @@ function alfinete(cor) {
 function conteudoCartao(p) {
   const r = regiaoDe(p);
   return [
-    el("img", { src: p.foto || "foto.png", alt: "", draggable: false }),
+    el("img", { src: p.foto || "foto.png?v=2", alt: "", draggable: false }),
     el("div", { className: "nome", textContent: nomeDe(p), title: nomeDe(p) }),
     el("div", { className: "est" + (p.estagio ? "" : " desc"), textContent: p.estagio ? `Estágio ${p.estagio}` : "Estágio desconhecido" }),
     el("div", { className: "reg" + (p.regiao ? "" : " desc"), textContent: p.regiao ? r.nome : "região desconhecida" }),
@@ -512,7 +535,7 @@ function ligarNo(id, e, alca) {
     e.classList.remove("ligando");
     nos.forEach(n => n.el.classList.remove("alvo-lig"));
     desenharTemp();
-    if (alvo) pedir({ tipo: "ligacao.add", id: crypto.randomUUID(), de: id, para: alvo, pagina });
+    if (alvo) pedir({ tipo: "ligacao.add", de: id, para: alvo, pagina });
   });
   alca.addEventListener("pointercancel", () => { ligando = null; e.classList.remove("ligando"); desenharTemp(); });
 }
@@ -611,6 +634,15 @@ function renderTudo() {
   sincronizar();
   renderLista();
   renderEditor(false);
+  mostrarUso();
+}
+function mostrarUso() {
+  const box = $("uso");
+  if (!isGM) { box.hidden = true; return; }
+  const kb = JSON.stringify(empacotar({ pessoas, ligacoes, paginas })).length / 1024;
+  box.hidden = false;
+  box.textContent = `Espaço usado na sala: ${kb.toFixed(1)} KB (o Owlbear limita em cerca de 16 KB).`;
+  box.style.color = kb > 12 ? "#ff8a80" : "";
 }
 
 // ---------- painel lateral ----------
@@ -720,8 +752,11 @@ function vagaNo(pg) {
 $("novo").addEventListener("click", async () => {
   if (!isGM) return;
   const f = vagaFicha(), n = vagaNo(1);
-  const p = { id: crypto.randomUUID(), nome: "", foto: "", estagio: "", regiao: "", assinatura: "", fx: f.fx, fy: f.fy, arv: { 1: { tx: n.tx, ty: n.ty } } };
-  await pedir({ tipo: "pessoa.add", pessoa: p });
+  let id;
+  do { id = Math.random().toString(36).slice(2, 10); } while (id.length < 6 || pessoas.some(x => x.id === id));   // id curto = ocupa menos espaço na sala
+  const p = { id, nome: "", foto: "", estagio: "", regiao: "", assinatura: "", fx: f.fx, fy: f.fy, arv: { 1: { tx: n.tx, ty: n.ty } } };
+  const r = await pedir({ tipo: "pessoa.add", pessoa: p });
+  if (!r.ok) return;
   selecionar(p.id);
   $("editor").querySelector("input")?.focus();
 });
@@ -970,9 +1005,7 @@ document.addEventListener("pointerdown", e => {
 OBR.onReady(async () => {
   isGM = (await OBR.player.getRole()) === "GM";
   const meta = await OBR.room.getMetadata();
-  pessoas = normalizarPessoas(meta[KEY_PESSOAS]);
-  ligacoes = normalizarLigacoes(meta[KEY_LIGACOES]);
-  paginas = normalizarPaginas(meta[KEY_PAGINAS], pessoas, ligacoes);
+  lerDados(meta);
   if (meta[CFG_KEY]?.tam) cfg.tam = clamp(Number(meta[CFG_KEY].tam) || cfg.tam, 80, 150);
 
   $("novo").hidden = !isGM;
@@ -984,10 +1017,7 @@ OBR.onReady(async () => {
   renderTudo();
 
   OBR.room.onMetadataChange(m => {
-    pessoas = normalizarPessoas(m[KEY_PESSOAS]);
-    ligacoes = normalizarLigacoes(m[KEY_LIGACOES]);
-    paginas = normalizarPaginas(m[KEY_PAGINAS], pessoas, ligacoes);
-    if (pagina > paginas) pagina = paginas;
+    lerDados(m);
     if (m[CFG_KEY]?.tam) { cfg.tam = clamp(Number(m[CFG_KEY].tam) || cfg.tam, 80, 150); mostrarTam(); }
     if (arrasto || ligando) { sincronizar(); renderLista(); return; }
     renderTudo();
