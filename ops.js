@@ -44,8 +44,45 @@ export function normalizarPessoa(p) {
     arv
   };
 }
-export const normalizarPessoas = l => (Array.isArray(l) ? l : []).filter(p => p && p.id != null).map(normalizarPessoa);
-export const normalizarLigacoes = l => (Array.isArray(l) ? l : [])
+// ---------- formato compacto guardado na sala ----------
+// O Owlbear limita o tamanho dos dados da sala (~16 KB). Por isso tudo é guardado em listas curtas:
+//   pessoa  = [id, nome, foto, estagio(0-4), regiao, assinatura, fx, fy, [quadro, tx, ty, quadro, tx, ty...]]
+//   ligação = [índice de quem mordeu, índice de quem foi mordido, quadro]
+// Os formatos antigos (objetos) continuam sendo lidos e viram compactos no próximo salvamento.
+const arred = n => Math.round(n * 1000) / 1000;
+const idLigacao = (pg, de, para) => `${pg}:${de}>${para}`;
+
+function empacotarPessoa(p) {
+  const arv = [];
+  for (const [pg, v] of Object.entries(p.arv)) arv.push(Number(pg), arred(v.tx), arred(v.ty));
+  return [p.id, p.nome, p.foto, Math.max(0, ESTAGIOS.indexOf(p.estagio)), p.regiao, p.assinatura, arred(p.fx), arred(p.fy), arv];
+}
+function desempacotarPessoa(a) {
+  const arv = {}, l = Array.isArray(a[8]) ? a[8] : [];
+  for (let i = 0; i + 2 < l.length; i += 3) arv[l[i]] = { tx: l[i + 1], ty: l[i + 2] };
+  return { id: a[0], nome: a[1], foto: a[2], estagio: ESTAGIOS[a[3]] ?? "", regiao: a[4], assinatura: a[5], fx: a[6], fy: a[7], arv };
+}
+export function empacotar(est) {
+  const idx = new Map(est.pessoas.map((p, i) => [p.id, i]));
+  return {
+    [KEY_PESSOAS]: est.pessoas.map(empacotarPessoa),
+    [KEY_LIGACOES]: est.ligacoes.filter(l => idx.has(l.de) && idx.has(l.para)).map(l => [idx.get(l.de), idx.get(l.para), l.pagina]),
+    [KEY_PAGINAS]: est.paginas
+  };
+}
+export const tamanhoGravado = est => JSON.stringify(empacotar(est)).length;
+
+export const normalizarPessoas = l => (Array.isArray(l) ? l : [])
+  .map(e => (Array.isArray(e) ? desempacotarPessoa(e) : e))
+  .filter(p => p && p.id != null)
+  .map(normalizarPessoa);
+// pessoas = lista já normalizada (as ligações compactas apontam para a posição de cada pessoa na lista)
+export const normalizarLigacoes = (l, pessoas = []) => (Array.isArray(l) ? l : [])
+  .map(x => {
+    if (!Array.isArray(x)) return x;
+    const de = pessoas[x[0]]?.id, para = pessoas[x[1]]?.id;
+    return de == null || para == null ? null : { id: idLigacao(numPagina(x[2]), de, para), de, para, pagina: x[2] };
+  })
   .filter(x => x && x.id != null && x.de != null && x.para != null)
   .map(x => ({ id: String(x.id), de: String(x.de), para: String(x.para), pagina: numPagina(x.pagina) }));
 export function normalizarPaginas(v, pessoas, ligacoes) {
@@ -194,7 +231,7 @@ export function aplicarOp(est, op, mestre) {
       const daPagina = est.ligacoes.filter(l => l.pagina === pg);
       if (daPagina.some(l => l.de === de && l.para === para)) return nao("Essa mordida já está na árvore.");
       if (alcanca(daPagina, para, de)) return nao("Isso faria um ciclo: quem foi mordido não pode ter mordido antes.");
-      est.ligacoes.push({ id: String(op.id || `${pg}:${de}>${para}`), de, para, pagina: pg });
+      est.ligacoes.push({ id: idLigacao(pg, de, para), de, para, pagina: pg });
       return { ok: true };
     }
     case "ligacao.remove": {
@@ -220,20 +257,23 @@ export function aplicarOp(est, op, mestre) {
 
 // ---------- gravação na sala (uma de cada vez) ----------
 let fila = Promise.resolve();
+function erroAoSalvar(e) {
+  const msg = e?.error?.message ?? e?.message ?? "";
+  const tamanho = /larg|size|limit|exce|big|long|tamanho/i.test(msg);
+  return "Não foi possível salvar" + (msg ? ": " + msg : ".") + (tamanho || !msg ? " (provável limite de tamanho dos dados da sala do Owlbear: remova alguém ou fotos da biblioteca)" : "");
+}
 export function gravar(OBR, op, mestre) {
   fila = fila.then(async () => {
     const meta = await OBR.room.getMetadata();
-    const pessoas = normalizarPessoas(meta[KEY_PESSOAS]), ligacoes = normalizarLigacoes(meta[KEY_LIGACOES]);
+    const pessoas = normalizarPessoas(meta[KEY_PESSOAS]);
+    const ligacoes = normalizarLigacoes(meta[KEY_LIGACOES], pessoas);
     const est = { pessoas, ligacoes, paginas: normalizarPaginas(meta[KEY_PAGINAS], pessoas, ligacoes) };
-    const antes = { p: JSON.stringify(est.pessoas), l: JSON.stringify(est.ligacoes), g: est.paginas };
+    const antes = JSON.stringify(empacotar(est));
     const r = aplicarOp(est, op, mestre);
     if (!r.ok) return r;
-    const mudanca = {};
-    if (JSON.stringify(est.pessoas) !== antes.p) mudanca[KEY_PESSOAS] = est.pessoas;
-    if (JSON.stringify(est.ligacoes) !== antes.l) mudanca[KEY_LIGACOES] = est.ligacoes;
-    if (est.paginas !== antes.g) mudanca[KEY_PAGINAS] = est.paginas;
-    if (Object.keys(mudanca).length) await OBR.room.setMetadata(mudanca);
+    const novo = empacotar(est);
+    if (JSON.stringify(novo) !== antes) await OBR.room.setMetadata(novo);   // as três chaves juntas (os índices das ligações dependem da lista)
     return r;
-  }).catch(e => ({ ok: false, motivo: e?.error?.message ?? e?.message ?? "Erro ao salvar." }));
+  }).catch(e => ({ ok: false, motivo: erroAoSalvar(e) }));
   return fila;
 }
